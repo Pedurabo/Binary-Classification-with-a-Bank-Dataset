@@ -19,7 +19,7 @@ from typing import List, Optional
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import roc_auc_score, brier_score_loss, log_loss
 from sklearn.model_selection import StratifiedKFold
 from sklearn.feature_selection import mutual_info_classif
 
@@ -28,6 +28,26 @@ sys.path.append(str(Path(__file__).parent.parent / "src"))
 
 from config import Config
 from utils.logging_config import setup_logging
+
+
+def probability_metrics(y, probabilities):
+    """Evaluate binary probabilities without fitting or modifying predictions."""
+    p = np.asarray(probabilities, dtype=float)
+    labels = np.asarray(y)
+    if p.ndim != 1 or labels.shape != p.shape or not p.size:
+        raise ValueError("Expected aligned nonempty binary observations")
+    if not np.isfinite(p).all() or np.any((p < 0) | (p > 1)):
+        raise ValueError("Invalid predicted probabilities")
+    if not np.isin(labels, [0, 1]).all():
+        raise ValueError("Expected binary labels")
+    bins = np.minimum((p * 10).astype(int), 9)
+    ece = sum(
+        float(mask.sum()) / len(p) * abs(float(p[mask].mean()) - float(labels[mask].mean()))
+        for i in range(10) for mask in [bins == i] if mask.any()
+    )
+    return {"brier_score": float(brier_score_loss(labels, p)),
+            "log_loss": float(log_loss(labels, p, labels=[0, 1])),
+            "ece_10_bins": float(ece)}
 
 
 def correlation_prune_columns(df: pd.DataFrame, threshold: float) -> List[str]:
@@ -250,7 +270,7 @@ def main() -> None:
         if "y" not in train_df.columns:
             raise ValueError("Combined train rows must include 'y' column")
         # Align columns
-        feature_cols = sorted(list(set(train_df.columns) | set(test_df.columns) - {"y"}))
+        feature_cols = sorted(list((set(train_df.columns) | set(test_df.columns)) - {"y", "id"}))
         X = train_df.reindex(columns=feature_cols).copy()
         y = train_df["y"].astype(int)
         X_test = test_df.reindex(columns=feature_cols).copy()
@@ -301,7 +321,8 @@ def main() -> None:
     params["scale_pos_weight"] = scale_pos_weight
 
     kf = StratifiedKFold(n_splits=args.folds, shuffle=True, random_state=args.seed)
-    oof = np.zeros(len(X), dtype=float)
+    oof = np.full(len(X), np.nan, dtype=float)
+    fold_ids = np.zeros(len(X), dtype=int)
     test_preds = []
     fold_metrics = []
 
@@ -444,6 +465,7 @@ def main() -> None:
                 logger.warning("GPU training failed on fold %s. Falling back to CPU for remaining folds.", fold)
                 use_gpu = False
                 params = build_xgb_params(args.n_jobs, args.seed, use_gpu=False)
+                params["scale_pos_weight"] = scale_pos_weight
                 model = xgb_classifier_cls(**params)
                 model.fit(
                     x_train_fold,
@@ -455,9 +477,13 @@ def main() -> None:
                 raise
 
         val_pred = model.predict_proba(x_valid_fold)[:, 1]
+        if np.any(fold_ids[val_idx] != 0):
+            raise ValueError("Duplicate validation assignment")
+        metrics = probability_metrics(y_valid_fold, val_pred)
         oof[val_idx] = val_pred
+        fold_ids[val_idx] = fold
         auc = roc_auc_score(y_valid_fold, val_pred)
-        fold_metrics.append({"fold": fold, "roc_auc": float(auc)})
+        fold_metrics.append({"fold": fold, "roc_auc": float(auc), **metrics})
         logger.info("Fold %s ROC AUC: %.5f", fold, auc)
 
         # Save model
@@ -469,8 +495,11 @@ def main() -> None:
         test_preds.append(test_pred)
 
     # OOF and overall metric
+    if np.any(fold_ids == 0):
+        raise ValueError("Incomplete validation assignments")
+    overall_metrics = probability_metrics(y, oof)
     overall_auc = roc_auc_score(y, oof)
-    fold_metrics.append({"fold": 0, "roc_auc": float(overall_auc)})
+    fold_metrics.append({"fold": 0, "roc_auc": float(overall_auc), **overall_metrics})
     logger.info("Overall OOF ROC AUC: %.5f", overall_auc)
 
     # Save metrics
@@ -478,7 +507,7 @@ def main() -> None:
     metrics_df.to_csv(reports_dir / "cv_metrics.csv", index=False)
 
     # Save OOF
-    oof_df = pd.DataFrame({"oof": oof, "fold": 0})
+    oof_df = pd.DataFrame({"oof": oof, "fold": fold_ids})
     oof_df.to_csv(data_dir / "oof.csv", index=False)
 
     # Save mean test predictions
